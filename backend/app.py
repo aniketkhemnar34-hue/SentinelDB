@@ -2,6 +2,13 @@ from flask import Flask, jsonify
 from flask_cors import CORS
 from config import Config
 from db import check_connection
+from routes.wallets import wallets_bp
+from routes.agents import agents_bp
+from routes.budgets import budgets_bp
+from routes.transactions import transactions_bp
+from routes.dashboard import dashboard_bp
+from routes.approvals import approvals_bp
+from routes.audit import audit_bp
 
 
 def create_app():
@@ -9,6 +16,15 @@ def create_app():
     # Local dev: only allow the frontend origin you actually use
     CORS(app, origins=["http://localhost:3000", "http://127.0.0.1:3000",
                        "http://localhost:5173", "http://127.0.0.1:5173"])
+
+    # Register blueprints
+    app.register_blueprint(wallets_bp)
+    app.register_blueprint(agents_bp)
+    app.register_blueprint(budgets_bp)
+    app.register_blueprint(transactions_bp)
+    app.register_blueprint(dashboard_bp)
+    app.register_blueprint(approvals_bp)
+    app.register_blueprint(audit_bp)
 
     @app.get("/api/health")
     def health():
