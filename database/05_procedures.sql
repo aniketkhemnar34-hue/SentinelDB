@@ -2,121 +2,78 @@
 CREATE OR REPLACE PROCEDURE PROCESS_DEBIT (
     p_wallet_id IN NUMBER,
     p_amount IN NUMBER,
+    p_category IN VARCHAR2,
+    p_vendor_name IN VARCHAR2,
     p_description IN VARCHAR2,
-    p_transaction_id OUT NUMBER,
-    p_status OUT VARCHAR2,
-    p_message OUT VARCHAR2
+    p_transaction_id OUT NUMBER
 )
 AS
-    v_balance WALLETS.balance%TYPE;
-    v_lock_status WALLETS.lock_status%TYPE;
-    v_organization_id WALLETS.organization_id%TYPE;
-    v_agent_id WALLETS.agent_id%TYPE;
-    v_budget_rule_id BUDGET_RULES.budget_rule_id%TYPE;
-    v_budget_limit BUDGET_RULES.budget_limit%TYPE;
-    v_spent_amount BUDGET_RULES.spent_amount%TYPE;
-    v_found NUMBER := 0;
+    v_balance NUMBER(14,2);
+    v_spent NUMBER(14,2);
+    v_limit NUMBER(14,2);
+    v_lock NUMBER;
 BEGIN
-    p_transaction_id := NULL;
-    p_status := 'REJECTED';
-    p_message := NULL;
-
     IF p_amount IS NULL OR p_amount <= 0 THEN
-        p_message := 'Amount must be greater than zero';
-        RETURN;
+        RAISE_APPLICATION_ERROR(-20010, 'Amount must be positive');
     END IF;
 
-    SAVEPOINT debit_start;
-
-    -- Lock the wallet so simultaneous debits cannot overspend it.
-    SELECT balance, lock_status, organization_id, agent_id
-    INTO v_balance, v_lock_status, v_organization_id, v_agent_id
+    SELECT lock_status
+    INTO v_lock
     FROM WALLETS
     WHERE wallet_id = p_wallet_id
     FOR UPDATE;
 
-    IF v_lock_status = 1 THEN
-        p_message := 'Wallet is locked';
-        RETURN;
+    IF v_lock = 1 THEN
+        RAISE_APPLICATION_ERROR(-20011, 'Wallet is locked');
     END IF;
+
+    SELECT balance
+    INTO v_balance
+    FROM WALLETS
+    WHERE wallet_id = p_wallet_id;
 
     IF v_balance < p_amount THEN
-        p_message := 'Insufficient wallet balance';
-        RETURN;
+        RAISE_APPLICATION_ERROR(-20012, 'Insufficient wallet balance');
     END IF;
 
-    -- Lock and check one active monthly budget, if present.
-    BEGIN
-        SELECT budget_rule_id, budget_limit, spent_amount
-        INTO v_budget_rule_id, v_budget_limit, v_spent_amount
-        FROM BUDGET_RULES
-        WHERE wallet_id = p_wallet_id
-          AND is_active = 1
-          AND period_type = 'MONTHLY'
-        ORDER BY budget_rule_id
-        FETCH FIRST 1 ROW ONLY
-        FOR UPDATE;
+    SELECT budget_limit, spent_amount
+    INTO v_limit, v_spent
+    FROM BUDGET_RULES
+    WHERE wallet_id = p_wallet_id
+      AND active = 1
+      AND period = 'MONTHLY'
+    FOR UPDATE;
 
-        v_found := 1;
-    EXCEPTION
-        WHEN NO_DATA_FOUND THEN
-            v_found := 0;
-    END;
-
-    IF v_found = 1 AND v_spent_amount + p_amount > v_budget_limit THEN
-        p_message := 'Monthly budget limit exceeded';
-        RETURN;
+    IF v_spent + p_amount > v_limit THEN
+        RAISE_APPLICATION_ERROR(-20013, 'Monthly budget exceeded');
     END IF;
 
-    -- Insert a completed transaction.
-    INSERT INTO TRANSACTIONS (
-        wallet_id, agent_id, budget_rule_id,
-        transaction_type, amount, status, description
-    )
-    VALUES (
-        p_wallet_id, v_agent_id,
-        CASE WHEN v_found = 1 THEN v_budget_rule_id ELSE NULL END,
-        'DEBIT', p_amount, 'COMPLETED', p_description
-    )
-    RETURNING transaction_id INTO p_transaction_id;
-
-    -- Update wallet balance.
     UPDATE WALLETS
     SET balance = balance - p_amount
     WHERE wallet_id = p_wallet_id;
 
-    -- Update the budget if one was found.
-    IF v_found = 1 THEN
-        UPDATE BUDGET_RULES
-        SET spent_amount = spent_amount + p_amount
-        WHERE budget_rule_id = v_budget_rule_id;
-    END IF;
+    UPDATE BUDGET_RULES
+    SET spent_amount = spent_amount + p_amount
+    WHERE wallet_id = p_wallet_id
+      AND active = 1
+      AND period = 'MONTHLY';
 
-    -- Write an audit entry.
-    INSERT INTO AUDIT_LOGS (
-        actor_agent_id, action, entity_type, entity_id, details
+    INSERT INTO TRANSACTIONS (
+        wallet_id, amount, transaction_type, category,
+        vendor_name, description, status, completed_at
     )
     VALUES (
-        v_agent_id,
-        'DEBIT_COMPLETED',
-        'TRANSACTION',
-        p_transaction_id,
-        'Debit amount: ' || TO_CHAR(p_amount, 'FM9999999990.00')
-    );
-
-    p_status := 'COMPLETED';
-    p_message := 'Debit completed successfully';
+        p_wallet_id, p_amount, 'DEBIT', p_category,
+        p_vendor_name, p_description, 'COMPLETED',
+        CURRENT_TIMESTAMP
+    )
+    RETURNING transaction_id INTO p_transaction_id;
 
 EXCEPTION
     WHEN NO_DATA_FOUND THEN
-        ROLLBACK TO debit_start;
-        p_transaction_id := NULL;
-        p_status := 'REJECTED';
-        p_message := 'Wallet not found';
-    WHEN OTHERS THEN
-        ROLLBACK TO debit_start;
-        p_transaction_id := NULL;
-        p_status := 'ERROR';
-        p_message := 'Database error: ' || SQLERRM;
+        RAISE_APPLICATION_ERROR(
+            -20014,
+            'Wallet or active monthly budget rule not found'
+        );
 END;
 /
